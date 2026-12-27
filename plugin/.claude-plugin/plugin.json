@@ -1,0 +1,10 @@
+{
+  "name": "brain-place",
+  "version": "0.2.0",
+  "description": "Put this Claude Code session on your desk in brain_place (/brain-place:place). Sends only working, waiting or idle and the kind of tool; never prompts, code or output.",
+  "author": {
+    "name": "BrianJChoi"
+  },
+  "homepage": "https://github.com/BrianJChoi/brain-place-agent-connect",
+  "license": "MIT"
+}

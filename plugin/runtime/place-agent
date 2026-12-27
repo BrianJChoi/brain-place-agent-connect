@@ -1,0 +1,163 @@
+#!/usr/bin/env node
+// place-agent: show your Claude Code, Codex or Gemini CLI session in brain_place (D-031, D-032).
+//   place-agent skill [install|remove] [claude] [codex] [gemini]  show, add or take away the place skill
+//   place-agent status       the saved connection: address, and whether brain_place takes it
+//   place-agent disconnect   forget this computer's connection (asks, at your own terminal)
+// The ZIP package also has the runner (lib/runner.mjs): connect, claude, codex, gemini, codex-hooks,
+// gemini-hooks. Sends only the session state (working / waiting / idle). Never prompts, files, code or output.
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { PACKAGE_DIR, placeOrigin, defaultOrigin, UNKNOWN_ORIGIN, packageVersion, readConfig } from './lib/config.mjs';
+import { SEND_TIMEOUT_MS } from './lib/sender.mjs';
+import { postJson } from './lib/post.mjs';
+import * as skill from './lib/skill-install.mjs';
+
+const out = (s) => process.stdout.write(s + '\n');
+const fail = (s, code = 1) => {
+  process.stderr.write(s + '\n');
+  process.exit(code);
+};
+
+/**
+ * Ask place whether this token works, without showing anything in the room: an `end` for a
+ * session that never started. 204 = good (and place records it as the token's last signal).
+ */
+async function check(origin, token) {
+  const url = new URL('/api/agent/events', origin).href;
+  return postJson(url, { Authorization: `Bearer ${token}` }, { session: `check-${randomBytes(12).toString('base64url')}`, event: 'end' }, SEND_TIMEOUT_MS * 2);
+}
+
+function explain(status, origin) {
+  if (status === 204) return `연결됨: ${origin}`;
+  if (status === 401 || status === 403) return '저장된 토큰이 맞지 않아요(brain_place에서 지웠거나, 계정이 승인 상태가 아니에요). 에이전트에서 /place(Codex는 $place)를 부르면 다시 연결해요.';
+  if (status === null) return `brain_place에 닿지 않아요(${origin}). 인터넷 연결을 확인하세요. 토큰은 저장돼 있어요.`;
+  return `brain_place가 ${status}로 답했어요. 잠시 뒤 다시 해 보세요.`;
+}
+
+async function status() {
+  out(`place-agent ${packageVersion()}`);
+  const c = readConfig();
+  if (!c) return out(`아직 연결하지 않았어요. 에이전트에서 /place(Codex는 $place)를 부르면 브라우저에서 허용받아 연결해요(주소: ${placeOrigin()}).`);
+  if (!c.origin) fail(UNKNOWN_ORIGIN);
+  // origin and token of the same read (review 12-10)
+  const s = await check(c.origin, c.token);
+  out(explain(s, c.origin));
+  if (s !== 204) process.exit(1);
+}
+
+/** Ask y/N on a terminal; not a terminal -> only with --yes. */
+async function confirm(question, yes) {
+  if (yes) return true;
+  if (!process.stdin.isTTY) return false;
+  process.stdout.write(question);
+  process.stdin.setEncoding('utf8');
+  process.stdin.resume();
+  const line = await new Promise((resolve) => process.stdin.once('data', resolve));
+  process.stdin.pause();
+  return /^\s*y(es)?\s*$/i.test(line);
+}
+
+const NAME = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI' };
+
+async function skillCmd([action, ...args]) {
+  const yes = args.includes('--yes');
+  const asked = args.filter((a) => !a.startsWith('--'));
+  const usage = '쓰는 법: ./place-agent skill [install|remove] [claude] [codex] [gemini] [--yes]';
+  if (action !== undefined && action !== 'install' && action !== 'remove') fail(usage, 2);
+  if (asked.some((a) => !skill.AGENTS.includes(a))) fail(usage, 2);
+  if (action === 'remove' && asked.length) fail('skill remove는 세 가지(Claude Code, Codex, Gemini CLI)를 함께 지워요. 이름 없이 ./place-agent skill remove 로 하세요.', 2);
+  const agents = asked.length ? skill.AGENTS.filter((a) => asked.includes(a)) : skill.AGENTS;
+  let p;
+  try {
+    p = skill.plan(action === 'remove' ? 'remove' : 'install', process.env, undefined, agents);
+  } catch (err) {
+    fail(err.message);
+  }
+  const notTty = process.stdin.isTTY ? '' : ' (터미널이 아니면 --yes를 붙이세요)';
+  const go = () => {
+    try {
+      skill.apply(action === 'remove' ? 'remove' : 'install', p);
+    } catch (err) {
+      fail(err.message);
+    }
+  };
+  const hookOf = (a) => p.parts.find((x) => x.kind === 'hook' && x.agent === a);
+  if (action === 'remove') {
+    if (!p.changed) return out('/place 스킬이 설치돼 있지 않아요. 바꾸지 않았어요.');
+    out('지울 것:');
+    for (const x of p.parts.filter((y) => y.changed)) out(x.kind === 'hook' ? `  ${x.file}의 place 훅(코드 사본을 가리키는 것만. 다른 훅과 설정은 그대로)` : `  ${x.file} (place-agent가 쓴 ${x.agent === 'gemini' ? '명령' : '스킬'})`);
+    if (p.appChanged) out(`  ${p.appDir} (스킬이 돌리는 코드 사본)`);
+    for (const x of p.parts.filter((y) => y.notOurs)) out(`그대로 두는 것: ${x.file} (place-agent가 쓴 것이 아니에요)`);
+    out(`Claude Code 설정(settings.json)과 다른 스킬은 건드리지 않아요. 연결 정보는 남아요(지우려면 터미널에서 ${SELF} disconnect).`);
+    if (!(await confirm('지울까요? [y/N] ', yes))) fail('바꾸지 않았어요.' + notTty);
+    go();
+    out('지웠어요. 열려 있는 세션에는 다음 세션부터 /place가 없어요.');
+    if (existsSync(RUNNER) && (hookOf('codex')?.changed || hookOf('gemini')?.changed)) out('./place-agent codex·gemini 로 여는 방법을 계속 쓰려면 codex-hooks install·gemini-hooks install 을 다시 하세요.');
+    return;
+  }
+  out(`코드 사본: ${p.appDir} (내려받은 폴더는 지워도 돼요)`);
+  for (const a of p.agents) {
+    const f = p.parts.find((x) => x.kind === 'file' && x.agent === a);
+    out('');
+    if (a === 'claude') {
+      out(`Claude Code 스킬 파일: ${f.file}`);
+      out('/place를 부른 세션에서만 그 스킬의 훅이 돌아요. 부르지 않은 세션과 Claude Code 설정(settings.json)은 그대로예요.');
+      continue;
+    }
+    const h = hookOf(a);
+    out(`${NAME[a]} ${a === 'codex' ? '스킬 파일($place)' : '명령 파일(/place)'}: ${f.file}`);
+    out(`${NAME[a]} 훅: ${h.file}에 place 훅 하나를 ${h.changed ? (h.replaced ? '이 코드 사본을 가리키도록 바꿔요(./place-agent ' + a + ' 로 여는 방법도 이 훅으로 계속 돼요)' : '더해요(이미 있는 훅과 설정은 그대로)') : '그대로 둬요(이미 이 코드 사본을 가리켜요)'}.`);
+    out(`  이 훅은 모든 ${NAME[a]} 세션에서 불리지만, ${a === 'codex' ? '$place' : '/place'}로 올린 세션이 없으면 파일 하나만 보고 바로 끝나요.`);
+    if (a === 'codex') out('  Codex는 훅이 새로 생기거나 모양·경로가 바뀌면 /hooks에서 다시 신뢰해 달라고 해요. 신뢰하기 전에는 $place가 "훅이 이 명령을 보지 못했어요"라고 답해요.');
+    if (a === 'gemini') out('  /place의 명령을 볼 때는 그것이 place 스크립트인지만 확인하고, 명령 내용은 어디에도 적지 않아요.');
+  }
+  out('');
+  out('훅은 상태(시작·일함·기다림·쉼·끝)와 도구 종류만 로컬 큐에 적고, 뒤에서 뜨는 전송기가 brain_place로 보내요. 프롬프트, 명령, 파일 경로, 출력은 적지도 보내지도 않아요.');
+  if (!p.changed) return out('이미 이 판이 설치돼 있어요. 바꾸지 않았어요.');
+  if (action !== 'install') return out(`넣으려면: ${SELF} skill install`);
+  if (!(await confirm('설치할까요? [y/N] ', yes))) fail('바꾸지 않았어요.' + notTty);
+  go();
+  out('설치했어요. 처음 한 번 브라우저에서 "허용"을 누르면, 부른 세션이 책상에 올라가요.');
+  if (p.agents.includes('claude')) out('- Claude Code: /place. 2.1.132 이상이 필요해요(claude --version). /clear나 /resume 뒤에는 다시 부르세요.');
+  if (p.agents.includes('codex')) out('- Codex: 새로 연 Codex의 /hooks에서 place 훅을 신뢰한 뒤 $place. 이 명령만 샌드박스 밖 실행을 물어요.');
+  if (p.agents.includes('gemini')) out('- Gemini CLI: 새로 연 Gemini에서 /place.');
+}
+
+// How the person calls this command, for the hints below (the public repository has it at plugin/runtime/).
+const SELF = process.argv[1] && process.argv[1].includes('/') ? JSON.stringify(process.argv[1]) : './place-agent';
+const RUNNER = join(PACKAGE_DIR, 'lib', 'runner.mjs');
+const runnerCmds = ['connect', 'claude', 'codex', 'gemini', 'codex-hooks', 'gemini-hooks'];
+const [cmd, ...rest] = process.argv.slice(2);
+const usage = `쓰는 법: place-agent skill [install|remove] [claude|codex|gemini] | status | disconnect${existsSync(RUNNER) ? ' | connect | claude [옵션…] | codex-hooks [install|remove] | codex [옵션…] | gemini-hooks [install|remove] | gemini [옵션…]' : ''}`;
+// Where the runner's connect goes: the saved connection's address, else the default (a connection
+// saved before 0.2.0 has none: connect replaces it, the runner itself refuses to send with it).
+const origin = readConfig()?.origin || defaultOrigin();
+if (runnerCmds.includes(cmd)) {
+  if (!existsSync(RUNNER)) fail(`${cmd}는 이 판에 없어요. 평소 쓰는 에이전트 안에서 /place(Codex는 $place)를 쓰세요. ${usage}`, 2);
+  const { COMMANDS } = await import('./lib/runner.mjs');
+  await COMMANDS[cmd](origin, rest);
+  process.exit(0);
+}
+switch (cmd) {
+  case 'skill':
+    await skillCmd(rest);
+    break;
+  case 'status':
+    await status();
+    break;
+  case 'disconnect': {
+    // the same path as /place disconnect: scope shown, only a person at a terminal answers y (review 12-08)
+    const { disconnect } = await import('./skill/place.mjs');
+    let code;
+    try {
+      code = await disconnect({ out, origin, how: `${SELF} disconnect` });
+    } catch (err) {
+      fail(err.message);
+    }
+    process.exit(code);
+  }
+  default:
+    out(usage);
+    process.exit(cmd ? 2 : 0);
+}

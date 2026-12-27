@@ -1,0 +1,15 @@
+{
+  "name": "brain-place",
+  "owner": {
+    "name": "BrianJChoi"
+  },
+  "description": "brain_place: put the agent session you are working in on your desk (state only).",
+  "plugins": [
+    {
+      "name": "brain-place",
+      "source": "./plugin",
+      "description": "Shows your agent session on your desk in brain_place: working, waiting or idle. State only.",
+      "version": "0.2.0"
+    }
+  ]
+}

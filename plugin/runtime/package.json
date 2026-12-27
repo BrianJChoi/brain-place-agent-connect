@@ -1,0 +1,8 @@
+{
+  "name": "place-agent",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Shows a Claude Code session in brain_place. Declares ES modules so place-agent runs on Node 18+.",
+  "engines": { "node": ">=18" }
+}
